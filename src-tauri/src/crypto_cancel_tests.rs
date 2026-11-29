@@ -563,106 +563,73 @@ fn test_a_folder_of_only_empty_folders_still_stops_between_entries() {
 
 #[test]
 fn test_one_huge_file_inside_a_folder_is_stopped_while_it_is_copied_not_after() {
-    // The flag is raised from another thread once the zip has started to grow, so the stop has to
-    // come from inside the copy of this one file: no entry boundary is left to catch it.
+    // The zip checks the flag once per entry and once per MiB it copies. This folder has two
+    // entries (the folder and one 8 MiB file), so the 5th check falls inside the copy of the
+    // file. Without the check inside the copy there are only two checks, and the zip would finish.
+    // Counting checks instead of waiting a few milliseconds keeps this the same on any machine.
     let base = fresh_dir("qre_cancel_zip_mid_file");
     let folder = base.join("docs");
     fs::create_dir_all(&folder).unwrap();
-    let big: u64 = 256 * 1024 * 1024;
-    fs::File::create(folder.join("huge.bin")).unwrap().set_len(big).unwrap();
+    fs::write(folder.join("big.bin"), noise(8 * 1024 * 1024)).unwrap();
     let out = base.join("docs.zip");
-    let flag = cancel::new_flag();
 
-    let watcher = {
-        let (flag, out) = (flag.clone(), out.clone());
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            while started.elapsed() < std::time::Duration::from_secs(60) {
-                if fs::metadata(&out).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
-                    cancel::request(&flag);
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            cancel::request(&flag);
-        })
-    };
-    let result = cancel::run_with(&flag, || crate::utils::zip_directory_to_file(&folder, &out));
-    watcher.join().unwrap();
+    cancel::test_stop::at_check(Some(5));
+    let result = crate::utils::zip_directory_to_file(&folder, &out);
+    cancel::test_stop::at_check(None);
 
-    assert_eq!(result.unwrap_err(), "Cancelled.", "the whole huge file was copied before the stop");
-    assert!(!out.exists());
+    assert_eq!(result.unwrap_err(), "Cancelled.", "the whole file was copied before the stop");
+    assert!(!out.exists(), "the half-written zip was left behind");
     let _ = fs::remove_dir_all(base);
 }
 
 #[test]
 fn test_hashing_a_big_file_before_locking_is_stopped_while_it_hashes() {
-    // The check before the first chunk is written is a later neighbour; this one must act at once.
-    // A stop that comes a moment after the start has to return in much less time than the hash
-    // alone takes.
+    // Before the first chunk is written, the lock hashes the whole file, checking the flag once per
+    // MiB. With a 16 MiB file the 5th check falls inside that hash, so the stop comes before any
+    // chunk is sealed, and the progress callback, which runs after each sealed chunk, never runs.
+    // Without the check in the hash, the 5th check is the one before the 5th chunk, so four chunks
+    // would be sealed first and the callback would have run four times.
     let base = fresh_dir("qre_cancel_prehash");
-    let input = base.join("huge.bin");
-    let big: u64 = 256 * 1024 * 1024;
-    fs::File::create(&input).unwrap().set_len(big).unwrap();
-    let locked = base.join("huge.bin.qre");
+    let input = base.join("big.bin");
+    fs::write(&input, noise(16 * 1024 * 1024)).unwrap();
+    let locked = base.join("big.bin.qre");
+    let chunks_sealed = std::cell::Cell::new(0u32);
 
-    // How long hashing this file takes, the same way the lock reads it.
-    let baseline = {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
-        let started = std::time::Instant::now();
-        let mut reader = std::io::BufReader::new(fs::File::open(&input).unwrap());
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            let n = reader.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let _ = hasher.finalize();
-        started.elapsed()
-    };
+    cancel::test_stop::at_check(Some(5));
+    let result = crypto_stream::encrypt_file_stream_as(
+        FileFormat::V8,
+        input.to_str().unwrap(),
+        locked.to_str().unwrap(),
+        &key(7),
+        "local",
+        None,
+        None,
+        None,
+        1,
+        |_, _| chunks_sealed.set(chunks_sealed.get() + 1),
+    );
+    cancel::test_stop::at_check(None);
 
-    // A busy machine can delay the thread that raises the flag, or this one. So the stop is tried
-    // up to three times, and the fastest run counts. A lock that never looks at the flag while it
-    // hashes takes the whole hash every time, so it still fails.
-    let mut fastest = std::time::Duration::MAX;
-    for _ in 0..3 {
-        let flag = cancel::new_flag();
-        let watcher = {
-            let flag = flag.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(baseline / 10);
-                cancel::request(&flag);
-            })
-        };
-        let started = std::time::Instant::now();
-        let result = cancel::run_with(&flag, || {
-            crypto_stream::encrypt_file_stream_as(
-                FileFormat::V8,
-                input.to_str().unwrap(),
-                locked.to_str().unwrap(),
-                &key(7),
-                "local",
-                None,
-                None,
-                None,
-                1,
-                |_, _| {},
-            )
-        });
-        let took = started.elapsed();
-        watcher.join().unwrap();
-
-        assert!(result.is_err() && crate::cancel::is_cancel_error(&result.unwrap_err()));
-        assert!(!locked.exists());
-        fastest = fastest.min(took);
-        if fastest < baseline / 2 {
-            break;
-        }
-    }
-    assert!(fastest < baseline / 2, "the lock kept hashing after the stop: {:?} against {:?} for the whole hash", fastest, baseline);
+    assert!(result.is_err() && crate::cancel::is_cancel_error(&result.unwrap_err()));
+    assert_eq!(chunks_sealed.get(), 0, "the lock went on to seal chunks after the stop, so it did not check while hashing");
+    assert!(!locked.exists());
+    assert_eq!(names(&base), vec!["big.bin"], "a part file was left behind");
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_the_stop_at_a_step_switch_counts_only_its_own_thread() {
+    // Guards the test switch itself: it must stop at exactly the step asked for, then turn off, and
+    // never reach a job on another thread.
+    cancel::test_stop::at_check(Some(3));
+    assert!(cancel::check().is_ok());
+    assert!(cancel::check().is_ok());
+    assert!(cancel::check().is_err(), "the 3rd check must stop");
+    assert!(cancel::check().is_ok(), "the switch must turn itself off after it fired");
+
+    cancel::test_stop::at_check(Some(1));
+    let other = std::thread::spawn(|| (0..10).all(|_| cancel::check().is_ok())).join().unwrap();
+    assert!(other, "a job on another thread was stopped");
+    assert!(cancel::check().is_err(), "the switch on this thread was used up by another thread");
+    cancel::test_stop::at_check(None);
 }

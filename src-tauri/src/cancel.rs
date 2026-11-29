@@ -65,6 +65,10 @@ pub fn is_cancelled() -> bool {
 
 /// `Err(CANCELLED)` if the job has been asked to stop. Called between steps.
 pub fn check() -> Result<()> {
+    #[cfg(test)]
+    if test_stop::due() {
+        return Err(anyhow!(CANCELLED));
+    }
     if is_cancelled() {
         Err(anyhow!(CANCELLED))
     } else {
@@ -75,4 +79,37 @@ pub fn check() -> Result<()> {
 /// True if this error is the one `check` gives.
 pub fn is_cancel_error(error: &anyhow::Error) -> bool {
     error.to_string() == CANCELLED
+}
+
+/// For tests only: press Stop at an exact step instead of after a guessed delay. A test that
+/// waits a few milliseconds and then raises the flag depends on how fast the machine is, and a
+/// busy CI machine makes it fail. Counting calls to [check] does not.
+#[cfg(test)]
+pub(crate) mod test_stop {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// The job on this thread stops at its `n`th call to [super::check] (1 is the first call).
+    /// `None` turns it off. Each test runs on its own thread, so tests do not affect each other.
+    pub fn at_check(n: Option<u64>) {
+        LEFT.with(|left| left.set(n));
+    }
+
+    /// Counts one call to check, and says whether this is the one to stop at.
+    pub(super) fn due() -> bool {
+        LEFT.with(|left| match left.get() {
+            Some(n) if n <= 1 => {
+                left.set(None);
+                true
+            }
+            Some(n) => {
+                left.set(Some(n - 1));
+                false
+            }
+            None => false,
+        })
+    }
 }
